@@ -2,7 +2,9 @@ use std::pin::Pin;
 
 use iroh_base::EndpointAddr;
 
-use crate::endpoint::{connection::ConnectionInfo, quic::VarInt};
+use iroh_base::EndpointId;
+
+use crate::endpoint::{connection::ConnectionInfo, quic::{Side, VarInt}};
 
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -84,11 +86,34 @@ pub trait EndpointHooks: std::fmt::Debug + Send + Sync {
         async { BeforeConnectOutcome::Accept }
     }
 
-    /// Intercept both incoming and outgoing connections once the TLS handshake has completed.
+    /// Intercept connections after the TLS handshake but before path registration.
     ///
-    /// At this point in time, we know the remote's endpoint id and ALPN. If any hook returns
-    /// [`AfterHandshakeOutcome::Reject`], the connection is closed with the provided error code
-    /// and reason.
+    /// This hook fires after the remote's identity is known from the TLS handshake, but
+    /// before the connection is registered with the socket's path management system. Rejecting
+    /// here prevents address exchange (holepunching) from occurring with the remote peer,
+    /// which is important for preventing IP address disclosure to unauthorized peers.
+    ///
+    /// If any hook returns [`AfterHandshakeOutcome::Reject`], the connection is closed
+    /// before registration and no network path information is exchanged.
+    fn before_registration<'a>(
+        &'a self,
+        _remote_id: &'a EndpointId,
+        _alpn: &'a [u8],
+        _side: Side,
+    ) -> impl Future<Output = AfterHandshakeOutcome> + Send + 'a {
+        async { AfterHandshakeOutcome::accept() }
+    }
+
+    /// Intercept both incoming and outgoing connections once the TLS handshake has completed
+    /// and the connection has been registered with the socket.
+    ///
+    /// At this point in time, we know the remote's endpoint id and ALPN, and path information
+    /// is available. If any hook returns [`AfterHandshakeOutcome::Reject`], the connection is
+    /// closed with the provided error code and reason.
+    ///
+    /// Note: by the time this hook runs, the connection has already been registered with the
+    /// socket's path management system and address exchange (holepunching) may have begun.
+    /// To reject connections before address exchange, use [`EndpointHooks::before_registration`].
     fn after_handshake<'a>(
         &'a self,
         _conn: &'a ConnectionInfo,
@@ -103,6 +128,12 @@ pub(crate) trait DynEndpointHooks: std::fmt::Debug + Send + Sync {
         remote_addr: &'a EndpointAddr,
         alpn: &'a [u8],
     ) -> BoxFuture<'a, BeforeConnectOutcome>;
+    fn before_registration<'a>(
+        &'a self,
+        remote_id: &'a EndpointId,
+        alpn: &'a [u8],
+        side: Side,
+    ) -> BoxFuture<'a, AfterHandshakeOutcome>;
     fn after_handshake<'a>(
         &'a self,
         conn: &'a ConnectionInfo,
@@ -116,6 +147,15 @@ impl<T: EndpointHooks> DynEndpointHooks for T {
         alpn: &'a [u8],
     ) -> BoxFuture<'a, BeforeConnectOutcome> {
         Box::pin(EndpointHooks::before_connect(self, remote_addr, alpn))
+    }
+
+    fn before_registration<'a>(
+        &'a self,
+        remote_id: &'a EndpointId,
+        alpn: &'a [u8],
+        side: Side,
+    ) -> BoxFuture<'a, AfterHandshakeOutcome> {
+        Box::pin(EndpointHooks::before_registration(self, remote_id, alpn, side))
     }
 
     fn after_handshake<'a>(
@@ -151,6 +191,23 @@ impl EndpointHooksList {
             }
         }
         BeforeConnectOutcome::Accept
+    }
+
+    pub(super) async fn before_registration(
+        &self,
+        remote_id: &EndpointId,
+        alpn: &[u8],
+        side: Side,
+    ) -> AfterHandshakeOutcome {
+        for hook in self.inner.iter() {
+            match hook.before_registration(remote_id, alpn, side).await {
+                AfterHandshakeOutcome::Accept => continue,
+                reject @ AfterHandshakeOutcome::Reject { .. } => {
+                    return reject;
+                }
+            }
+        }
+        AfterHandshakeOutcome::Accept
     }
 
     pub(super) async fn after_handshake(&self, conn: &ConnectionInfo) -> AfterHandshakeOutcome {

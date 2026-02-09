@@ -268,20 +268,30 @@ fn conn_from_quinn_conn(
         }
     };
 
-    // Register this connection with the socket.
-    let fut = ep
-        .sock
-        .register_connection(info.endpoint_id, conn.weak_handle());
-
-    // Check hooks
     let sock = ep.sock.clone();
+    let ep = ep.clone();
     Ok(async move {
-        let paths = fut.await?;
+        // Check before_registration hook BEFORE registering with the socket.
+        // This prevents address exchange (holepunching) with rejected peers.
+        let side = conn.side();
+        if let AfterHandshakeOutcome::Reject { error_code, reason } =
+            sock.hooks.before_registration(&info.endpoint_id, &info.alpn, side).await
+        {
+            conn.close(error_code, &reason);
+            return Err(e!(ConnectingError::LocallyRejected));
+        }
+
+        // Register this connection with the socket (triggers path management / holepunching).
+        let paths = ep
+            .sock
+            .register_connection(info.endpoint_id, conn.weak_handle())
+            .await?;
         let conn = Connection {
             data: HandshakeCompletedData { info, paths },
             inner: conn,
         };
 
+        // Check after_handshake hook (path info now available).
         if let AfterHandshakeOutcome::Reject { error_code, reason } =
             sock.hooks.after_handshake(&conn.to_info()).await
         {
