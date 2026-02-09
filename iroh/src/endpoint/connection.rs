@@ -343,18 +343,30 @@ fn conn_from_noq_conn(
         alpn = %String::from_utf8_lossy(&info.alpn),
     );
 
-    // Register this connection with the socket.
-    let fut = ep.inner.register_connection(info.endpoint_id, conn.clone());
-
-    // Check hooks
     let inner = ep.inner.clone();
     Ok(async move {
-        let paths = fut.await?;
+        // Check before_registration hook BEFORE registering with the socket.
+        // This prevents address exchange (holepunching) with rejected peers.
+        let side = conn.side();
+        if let AfterHandshakeOutcome::Reject { error_code, reason } = inner
+            .hooks
+            .before_registration(&info.endpoint_id, &info.alpn, side)
+            .await
+        {
+            conn.close(error_code, &reason);
+            return Err(e!(ConnectingError::LocallyRejected));
+        }
+
+        // Register this connection with the socket (triggers path management / holepunching).
+        let paths = inner
+            .register_connection(info.endpoint_id, conn.clone())
+            .await?;
         let conn = Connection {
             data: HandshakeCompletedData { info, paths },
             inner: conn,
         };
 
+        // Check after_handshake hook (path info now available).
         if let AfterHandshakeOutcome::Reject { error_code, reason } =
             inner.hooks.after_handshake(&conn).await
         {

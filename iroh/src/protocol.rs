@@ -767,6 +767,106 @@ mod tests {
         Ok(())
     }
 
+    /// Records every `before_registration` call and rejects server-side connections
+    /// with `REJECT_CODE` when `reject` is set.
+    #[derive(Debug)]
+    struct RegistrationHook {
+        reject: bool,
+        calls: std::sync::Arc<Mutex<Vec<(iroh_base::EndpointId, Vec<u8>, crate::endpoint::Side)>>>,
+    }
+
+    const REJECT_CODE: u32 = 42;
+
+    impl EndpointHooks for RegistrationHook {
+        async fn before_registration<'a>(
+            &'a self,
+            remote_id: &'a iroh_base::EndpointId,
+            alpn: &'a [u8],
+            side: crate::endpoint::Side,
+        ) -> crate::endpoint::AfterHandshakeOutcome {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((*remote_id, alpn.to_vec(), side));
+            if self.reject && side == crate::endpoint::Side::Server {
+                crate::endpoint::AfterHandshakeOutcome::Reject {
+                    error_code: REJECT_CODE.into(),
+                    reason: b"not registered".to_vec(),
+                }
+            } else {
+                crate::endpoint::AfterHandshakeOutcome::Accept
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn test_before_registration_hook_rejects() -> Result {
+        let calls = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let e1 = Endpoint::builder(presets::Minimal)
+            .hooks(RegistrationHook {
+                reject: true,
+                calls: calls.clone(),
+            })
+            .bind()
+            .await?;
+        let r1 = Router::builder(e1.clone()).accept(ECHO_ALPN, Echo).spawn();
+        let e2 = Endpoint::bind(presets::Minimal).await?;
+
+        let reason = match e2.connect(r1.endpoint().addr(), ECHO_ALPN).await {
+            // The client may finish its side of the handshake before the close arrives.
+            Ok(conn) => conn.closed().await,
+            Err(ConnectError::Connection { source, .. }) => source,
+            Err(err) => panic!("unexpected connect error: {err:?}"),
+        };
+        assert!(
+            matches!(
+                &reason,
+                ConnectionError::ApplicationClosed(ApplicationClose { error_code, .. })
+                    if *error_code == REJECT_CODE.into()
+            ),
+            "{reason:?}"
+        );
+
+        let calls = calls.lock().unwrap().clone();
+        assert_eq!(
+            calls,
+            vec![(e2.id(), ECHO_ALPN.to_vec(), crate::endpoint::Side::Server)]
+        );
+
+        r1.shutdown().await.anyerr()?;
+        e2.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn test_before_registration_hook_accepts() -> Result {
+        let calls = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let e1 = Endpoint::builder(presets::Minimal)
+            .hooks(RegistrationHook {
+                reject: false,
+                calls: calls.clone(),
+            })
+            .bind()
+            .await?;
+        let r1 = Router::builder(e1.clone()).accept(ECHO_ALPN, Echo).spawn();
+        let e2 = Endpoint::bind(presets::Minimal).await?;
+
+        let conn = e2.connect(r1.endpoint().addr(), ECHO_ALPN).await?;
+        let (mut send, mut recv) = conn.open_bi().await.anyerr()?;
+        send.write_all(b"hello").await.anyerr()?;
+        send.finish().anyerr()?;
+        assert_eq!(recv.read_to_end(100).await.anyerr()?, b"hello");
+        conn.close(0u32.into(), b"done");
+
+        assert_eq!(calls.lock().unwrap().len(), 1);
+
+        r1.shutdown().await.anyerr()?;
+        e2.close().await;
+        Ok(())
+    }
+
     /// Test that `Accepting::remote_addr()` is consistent with `Incoming::remote_addr()`.
     #[tokio::test]
     #[traced_test]
